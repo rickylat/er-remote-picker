@@ -1,0 +1,130 @@
+<!doctype html>
+<!--
+  ER remote Picker (ER-M3-001 remote cold onboarding, owner decision 07/12/2026).
+
+  A static page with no backend: the owner opens it from any browser (phone included),
+  signs in with the Google account that owns the documents, and selects exactly the
+  documents an ER onboarding receipt names. Google records the selection as a drive.file
+  grant for the node's Google Cloud project (setAppId = project number), the same project
+  as the node's broker, so the broker's own token can then read them. Nothing is sent
+  anywhere else; the access token lives only in this page's memory; no scope wider than
+  drive.file is requested.
+
+  Publication (owner gate): fill NODES below with, per node, the Web OAuth client id of the
+  node's Cloud project (Authorized JavaScript origin = the page's origin), an API key
+  restricted to the Picker API and to the page's HTTP referrer, and the project number.
+  Client id, API key and project number are not secrets (they are public in any web app).
+-->
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'unsafe-inline' https://apis.google.com https://accounts.google.com https://*.gstatic.com; frame-src https://docs.google.com https://drive.google.com https://accounts.google.com https://content.googleapis.com; connect-src https://*.googleapis.com https://accounts.google.com; style-src 'unsafe-inline' https://accounts.google.com; img-src https: data:">
+<meta name="referrer" content="strict-origin">
+<title>ER - Picker remoto</title>
+<style>
+  body { font: 16px/1.45 system-ui, sans-serif; margin: 1.2rem; max-width: 40rem; }
+  button { font-size: 1.05rem; padding: .7rem 1rem; margin: .3rem 0; }
+  code { word-break: break-all; }
+  .ok { color: #0a6b2b; } .bad { color: #a11; }
+</style>
+</head>
+<body>
+<h1>ER - selezione documenti (drive.file)</h1>
+<p id="what"></p>
+<button id="go" disabled>Accedi e seleziona</button>
+<ul id="result"></ul>
+<script>
+"use strict";
+// OWNER: one entry per node, filled at publication (no secret).
+const NODES = {
+  "asus-core": {
+    "client_id": "298159470027-n22lh7cc7ggrmvjrfgdonlatk2gskapt.apps.googleusercontent.com",
+    "api_key": "AIzaSyAqASN0YsBegBmoUBE1wc2VxDI3YFmG-nA",
+    "app_id": "298159470027"
+  },
+  "msi-wsl": {
+    "client_id": "330013761673-vajc8fseb5lqgl4hvmt6bmg0jgs7m2gu.apps.googleusercontent.com",
+    "api_key": "AIzaSyBvK8oXT5ODng6D-3ZW4we4JrBHAGe-tY8",
+    "app_id": "330013761673"
+  }
+};
+const SCOPE = "https://www.googleapis.com/auth/drive.file";
+const params = new URLSearchParams(location.search);
+const node = params.get("node") || "";
+const wanted = (params.get("docs") || "").split(",").filter(Boolean);
+const what = document.getElementById("what");
+const result = document.getElementById("result");
+const go = document.getElementById("go");
+const ID = /^[A-Za-z0-9_-]{20,128}$/;
+const NODE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function say(text, cls) {
+  const li = document.createElement("li");
+  li.textContent = text;
+  if (cls) li.className = cls;
+  result.appendChild(li);
+}
+
+const config = NODE.test(node) ? NODES[node] : undefined;
+if (!config || !wanted.every((d) => ID.test(d)) || wanted.length < 1 || wanted.length > 10) {
+  what.textContent = "Link non valido: nodo sconosciuto o documenti non validi.";
+} else {
+  what.textContent = "Nodo " + node + ": selezionare esattamente " + wanted.length +
+    " documento/i indicati nella ricevuta ER (" + wanted.join(", ") + ").";
+  let token = null;
+  const load = (src) => new Promise((ok, ko) => {
+    const s = document.createElement("script");
+    s.src = src; s.async = true; s.onload = ok; s.onerror = ko;
+    document.head.appendChild(s);
+  });
+  Promise.all([load("https://accounts.google.com/gsi/client"), load("https://apis.google.com/js/api.js")])
+    .then(() => new Promise((ok) => gapi.load("picker", ok)))
+    .then(() => {
+      const client = google.accounts.oauth2.initTokenClient({
+        client_id: config.client_id, scope: SCOPE, include_granted_scopes: false,
+        callback: (answer) => {
+          if (answer.error || !google.accounts.oauth2.hasGrantedAllScopes(answer, SCOPE)) {
+            say("Autorizzazione non concessa.", "bad"); return;
+          }
+          token = answer.access_token;
+          const view = new google.picker.DocsView(google.picker.ViewId.DOCUMENTS)
+            .setIncludeFolders(false).setMode(google.picker.DocsViewMode.LIST);
+          // Only the named documents are offered; without that restriction nothing opens.
+          if (typeof view.setFileIds !== "function") {
+            say("Questo Picker non permette di limitare la scelta ai documenti indicati: " +
+                "nessuna selezione.", "bad"); token = null; return;
+          }
+          view.setFileIds(wanted.join(","));
+          new google.picker.PickerBuilder()
+            .addView(view)
+            .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
+            .setOAuthToken(token).setDeveloperKey(config.api_key).setAppId(config.app_id)
+            .setCallback((data) => {
+              if (data.action !== google.picker.Action.PICKED) return;
+              const picked = data.docs.map((d) => d.id);
+              for (const id of picked) {
+                say((wanted.includes(id) ? "Selezionato: " : "NON richiesto (ignorato da ER): ") + id,
+                    wanted.includes(id) ? "ok" : "bad");
+              }
+              const missing = wanted.filter((d) => !picked.includes(d));
+              say(missing.length ? "Mancano ancora: " + missing.join(", ") :
+                  "Fatto: ER riprende l'onboarding al prossimo tentativo (entro 5 minuti).",
+                  missing.length ? "bad" : "ok");
+              // Not revoked: a revocation may withdraw the app's consent and with it the
+              // drive.file selection just made. The token expires by itself (1 hour) and
+              // is dropped here.
+              token = null;
+            })
+            .build().setVisible(true);
+        },
+      });
+      go.disabled = false;
+      go.onclick = () => client.requestAccessToken({prompt: ""});
+    })
+    .catch(() => say("Impossibile caricare le librerie Google.", "bad"));
+}
+</script>
+</body>
+</html>
